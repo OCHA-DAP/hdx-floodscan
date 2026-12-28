@@ -22,6 +22,7 @@ import pandas as pd
 import ocha_stratus as stratus
 import rioxarray as rxr
 import xarray as xr
+from rioxarray.exceptions import NoDataInBounds
 from hdx.data.dataset import Dataset
 from hdx.data.resource import Resource
 from hdx.location.country import Country
@@ -276,23 +277,27 @@ class Floodscan:
     def _get_latest_90_days_geotiffs(self):
         das = {}
 
-        existing_files = [
+        prefix = f"{self.configuration['processed_blob_path']}/aer_area"
+        # Map each date to its blob from the listing instead of rebuilding the
+        # name, so a version suffix change (e.g. _v05r01) doesn't drop every day.
+        blobs_by_date = {}
+        for name in sorted(
             x.name
-            for x in self.raster_container_client().list_blobs(
-                name_starts_with=f"{self.configuration['processed_blob_path']}/aer_area"
-            )
-        ]
+            for x in self.raster_container_client().list_blobs(name_starts_with=prefix)
+        ):
+            search_res = re.search("([0-9]{4}-[0-9]{2}-[0-9]{2})", name)
+            if search_res and name.endswith(".tif"):
+                blobs_by_date[search_res[0]] = name
+        if not blobs_by_date:
+            raise FileNotFoundError(f"No FloodScan geotiffs found under {prefix}")
 
-        latest_available_file = sorted(existing_files)[-1]
-        search_str = "([0-9]{4}-[0-9]{2}-[0-9]{2})"
-        search_res = re.search(search_str, latest_available_file)
-        latest_available_date = datetime.strptime(search_res[0], DATE_FORMAT)
+        latest_available_date = datetime.strptime(max(blobs_by_date), DATE_FORMAT)
         dates = create_date_range(90, latest_available_date)
 
         for date in dates:
-            blob = f"{self.configuration['processed_blob_path']}/aer_area_300s_v{date.strftime(DATE_FORMAT)}_v05r01.tif"
+            blob = blobs_by_date.get(date.strftime(DATE_FORMAT))
 
-            if blob in existing_files:
+            if blob:
                 geotiff_file_for_date = self.retriever.download_file(
                     url=blob,
                     container=RASTER_CONTAINER,
@@ -303,7 +308,7 @@ class Floodscan:
                 da_in = rxr.open_rasterio(geotiff_file_for_date, chunks="auto")
                 das[date] = da_in.sel({"band": 1}, drop=True)
             else:
-                logger.warning(f"Missing blob {blob} for date {date.strftime(DATE_FORMAT)}.")
+                logger.warning(f"Missing blob under {prefix} for date {date.strftime(DATE_FORMAT)}.")
 
         return das
 
@@ -338,13 +343,26 @@ class Floodscan:
             clip_bounds[iso3] = minx, miny, maxx, maxy
 
         # load and clip each raster
+        no_data_iso3s = set()
         for file in last90_days_files:
             ds = rxr.open_rasterio(file)
             for iso3, bounds in clip_bounds.items():
+                if iso3 in no_data_iso3s:
+                    continue
                 minx, miny, maxx, maxy = bounds
-                ds_clip = ds.rio.clip_box(minx, miny, maxx, maxy)
+                try:
+                    ds_clip = ds.rio.clip_box(minx, miny, maxx, maxy)
+                except NoDataInBounds:
+                    # Country lies outside the raster extent: skip it rather
+                    # than failing the publish for every other country.
+                    no_data_iso3s.add(iso3)
+                    self.errors.add(f"{iso3}: no raster data within country bounds")
+                    continue
                 out_file = join(self.folder, iso3, "geotiffs", basename(file))
                 ds_clip.rio.to_raster(out_file, driver="COG")
+
+        for iso3 in no_data_iso3s:
+            country_folders.pop(iso3, None)
 
         return country_folders
 
